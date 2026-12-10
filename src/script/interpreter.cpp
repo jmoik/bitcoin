@@ -1379,9 +1379,14 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
             const bool executing{conditions.all_true()};
             const CScript::const_iterator op_begin{pc};
             opcodetype opcode;
-            // Pushes are decoded without their payload, which an executed push
-            // copies straight into a word-padded stack value.
-            if (!GetScriptOp(pc, pend, opcode, nullptr)) return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
+            // An instruction other than a push is its opcode byte alone. Pushes
+            // are decoded without their payload, which an executed push copies
+            // straight into a word-padded stack value.
+            if (*pc > OP_PUSHDATA4) {
+                opcode = static_cast<opcodetype>(*pc++);
+            } else if (!GetScriptOp(pc, pend, opcode, nullptr)) {
+                return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
+            }
             const bool is_push{opcode <= OP_PUSHDATA4};
             const size_t push_header{!is_push ? 0U : opcode < OP_PUSHDATA1 ? 1U : opcode == OP_PUSHDATA1 ? 2U : opcode == OP_PUSHDATA2 ? 3U : 5U};
             // Instructions skipped in an inactive branch are funded by their weight.
