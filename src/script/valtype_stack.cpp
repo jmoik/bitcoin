@@ -16,10 +16,45 @@ ValtypeStack::ValtypeStack(std::span<const valtype> values)
     for (const valtype& value : values) push_back(value);
 }
 
+valtype ValtypeStack::NewStorage(size_t size)
+{
+    const size_t padded{biguint::WordPaddedCapacity(size)};
+    valtype value;
+    if (padded == 0) return value;
+    const size_t index{padded / 8 - 1};
+    if (index < SPARE_SIZES && m_spare_count[index] > 0) return std::move(m_spare[index][--m_spare_count[index]]);
+    value.reserve(padded);
+    return value;
+}
+
+valtype ValtypeStack::NewValue(std::span<const unsigned char> bytes)
+{
+    valtype value{NewStorage(bytes.size())};
+    value.assign(bytes.begin(), bytes.end());
+    return value;
+}
+
+valtype ValtypeStack::NewScalar(uint64_t number)
+{
+    valtype value{NewStorage(biguint::MinimalEncodingSize(number))};
+    for (; number != 0; number >>= 8) value.push_back(static_cast<unsigned char>(number));
+    return value;
+}
+
+void ValtypeStack::Recycle(valtype&& value)
+{
+    const size_t capacity{value.capacity()};
+    if (capacity == 0 || capacity % 8 != 0 || capacity / 8 > SPARE_SIZES) return;
+    const size_t index{capacity / 8 - 1};
+    if (m_spare_count[index] == SPARE_PER_SIZE) return;
+    value.clear();
+    m_spare[index][m_spare_count[index]++] = std::move(value);
+}
+
 void ValtypeStack::push_back(const valtype& value)
 {
     // Copy before the stack grows, which would move value if it were ours.
-    Append(biguint::WordPaddedValue(value));
+    Append(NewValue(value));
 }
 
 void ValtypeStack::push_back(valtype&& value)
@@ -29,7 +64,9 @@ void ValtypeStack::push_back(valtype&& value)
         // Stack limits count logical bytes, so copy shortened values out of
         // large buffers. This releases the old value's unused storage, which its
         // WRITE paid for; the copies from one buffer total at most its size.
-        value = biguint::WordPaddedValue(value);
+        valtype copy{NewValue(value)};
+        Recycle(std::move(value));
+        value = std::move(copy);
     } else if (value.capacity() < padded) {
         // Producers reserve the word padding; this guards values that did not.
         value.reserve(padded);
@@ -61,6 +98,7 @@ void ValtypeStack::Erase(size_t depth)
 {
     const auto it{m_stack.begin() + Index(depth)};
     m_total_size -= it->size();
+    Recycle(std::move(*it));
     m_stack.erase(it);
 }
 

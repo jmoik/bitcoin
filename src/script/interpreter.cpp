@@ -1403,7 +1403,7 @@ static ALWAYS_INLINE void PushBytes(ValtypeStack& stack, varops::Meter& meter, T
 // paying WRITE(n) for its n bytes.
 static ALWAYS_INLINE void PushScalar(ValtypeStack& stack, varops::Meter& meter, uint64_t value)
 {
-    PushBytes(stack, meter, biguint::ScalarValue(value));
+    PushBytes(stack, meter, stack.NewScalar(value));
 }
 
 //! The script path spend OP_TX reads, once script path validation has set all of it.
@@ -1468,7 +1468,7 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
             if (opcode != OP_TX) meter.Add(varops::BaseCost());
 
             if (is_push) {
-                valtype value{biguint::WordPaddedValue({op_begin + push_header, pc})};
+                valtype value{stack.NewValue({op_begin + push_header, pc})};
                 // OP_1NEGATE is an OP_SUCCESSx in Tapleaf 0xC2, so the minimal
                 // push of 0x81 is a direct one.
                 const bool direct_0x81{opcode == 1 && value.size() == 1 && value[0] == 0x81};
@@ -1767,6 +1767,7 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                     valtype x1{stack.PopValue()};
                     x1.reserve(biguint::WordPaddedCapacity(x1.size() + x2.size()));
                     x1.insert(x1.end(), x2.begin(), x2.end());
+                    stack.Recycle(std::move(x2));
                     PushBytes(stack, meter, std::move(x1));
                     break;
                 }
@@ -1925,10 +1926,12 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                     if (a && b && opcode == OP_SUB) {
                         if (*a < *b) return set_error(serror, SCRIPT_ERR_SUB_UNDERFLOW);
                         StoreSmallNumber(x1, *a - *b);
+                        stack.Recycle(std::move(x2));
                     } else if (a && b && !AdditionOverflow(*a, *b)) {
                         // An empty x1 is zero and may have no storage, so the sum goes to x2's.
                         if (x1.empty()) std::swap(x1, x2);
                         StoreSmallNumber(x1, *a + *b);
+                        stack.Recycle(std::move(x2));
                     } else {
                         BigUint n1{std::move(x1)};
                         BigUint n2{std::move(x2)};
@@ -1970,8 +1973,14 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                     valtype x2{PopOperand(stack, meter)};
                     valtype x1{PopOperand(stack, meter)};
                     const auto a{SmallNumber(x1)}, b{SmallNumber(x2)};
-                    const int cmp{a && b ? (*a < *b ? -1 : *a > *b ? 1 : 0)
-                                         : BigUint{std::move(x1)}.Compare(BigUint{std::move(x2)})};
+                    int cmp;
+                    if (a && b) {
+                        cmp = *a < *b ? -1 : *a > *b ? 1 : 0;
+                        stack.Recycle(std::move(x1));
+                        stack.Recycle(std::move(x2));
+                    } else {
+                        cmp = BigUint{std::move(x1)}.Compare(BigUint{std::move(x2)});
+                    }
                     bool result{false};
                     switch (opcode) {
                     case OP_NUMEQUAL:
@@ -2033,6 +2042,7 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                         a && b && std::bit_width(*a) + std::bit_width(*b) <= 64) {
                         // The product fits in 64 bits, and it is zero if x1 is empty.
                         StoreSmallNumber(x1, *a * *b);
+                        stack.Recycle(std::move(x2));
                     } else {
                         const BigUint n1{std::move(x1)};
                         const BigUint n2{std::move(x2)};
@@ -2055,6 +2065,7 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                     if (const auto a{SmallNumber(x1)}, b{SmallNumber(x2)}; a && b) {
                         if (*b == 0) return set_error(serror, SCRIPT_ERR_DIVIDE_BY_ZERO);
                         StoreSmallNumber(x1, opcode == OP_DIV ? *a / *b : *a % *b);
+                        stack.Recycle(std::move(x2));
                     } else {
                         BigUint n1{std::move(x1)};
                         BigUint n2{std::move(x2)};
@@ -2109,8 +2120,7 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                     }
                     meter.Add(varops::HashCost(opcode, in.size()));
                     const size_t hash_size{(opcode == OP_RIPEMD160 || opcode == OP_SHA1 || opcode == OP_HASH160) ? 20U : 32U};
-                    valtype hash;
-                    hash.reserve(biguint::WordPaddedCapacity(hash_size));
+                    valtype hash{stack.NewStorage(hash_size)};
                     hash.resize(hash_size);
                     if (opcode == OP_RIPEMD160) {
                         CRIPEMD160().Write(in.data(), in.size()).Finalize(hash.data());

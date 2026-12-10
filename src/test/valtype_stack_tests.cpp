@@ -187,4 +187,22 @@ BOOST_AUTO_TEST_CASE(missing_values_throw)
     CheckAccounting(stack, 3, 2);
 }
 
+BOOST_AUTO_TEST_CASE(removed_storage_is_reused)
+{
+    // The storage of a removed value of up to 32 bytes holds the next new value
+    // with the same word padding, and still has only that padding.
+    ValtypeStack stack;
+    for (const size_t size : {1, 8, 9, 16, 17, 24, 25, 32}) {
+        stack.push_back(valtype(size, 0x11));
+        const unsigned char* const data{stack.Top().data()};
+        stack.pop_back();
+        valtype value{stack.NewValue(valtype(size, 0x22))};
+        BOOST_CHECK(value.data() == data);
+        BOOST_CHECK(value == valtype(size, 0x22));
+        BOOST_CHECK(HasWordPadding(std::move(value)));
+    }
+    // Spare storage is not a stack value and counts toward no limit.
+    CheckAccounting(stack, 0, 32);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
