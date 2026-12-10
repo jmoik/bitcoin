@@ -8,6 +8,7 @@
 #include <attributes.h>
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
+#include <crypto/common.h>
 #include <crypto/ripemd160.h>
 #include <crypto/sha1.h>
 #include <crypto/sha256.h>
@@ -30,6 +31,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -1304,6 +1306,48 @@ static ALWAYS_INLINE BigUint PopNumber(ValtypeStack& stack, varops::Meter& meter
     return stack.PopBigUint();
 }
 
+// Whether a number is zero: all its bytes are zero, trailing zero bytes included.
+static ALWAYS_INLINE bool IsZeroNumber(std::span<const unsigned char> bytes)
+{
+    return std::ranges::all_of(bytes, [](unsigned char b) { return b == 0; });
+}
+
+// Pop the top value as a number and return whether it is zero, paying READ for it.
+static ALWAYS_INLINE bool PopIsZero(ValtypeStack& stack, varops::Meter& meter)
+{
+    meter.Add(varops::ReadCost(stack.Top().size()));
+    const bool zero{IsZeroNumber(stack.Top())};
+    stack.pop_back();
+    return zero;
+}
+
+// The value of a number of at most eight bytes, read as BigUint reads it:
+// little-endian, trailing zero bytes allowed. A longer number returns nullopt.
+static ALWAYS_INLINE std::optional<uint64_t> SmallNumber(std::span<const unsigned char> bytes)
+{
+    if (bytes.size() > 8) return std::nullopt;
+    unsigned char padded[8]{};
+    std::copy(bytes.begin(), bytes.end(), padded);
+    return ReadLE64(padded);
+}
+
+// Pop the top value as a count, depth or position, paying READ for it. A value
+// above 2^64 - 1 returns 2^64 - 1, so std::min with any bound gives what
+// BigUint::ToU64Clamped gives.
+static ALWAYS_INLINE uint64_t PopIndex(ValtypeStack& stack, varops::Meter& meter)
+{
+    const valtype& top{stack.Top()};
+    meter.Add(varops::ReadCost(top.size()));
+    uint64_t index{std::numeric_limits<uint64_t>::max()};
+    if (const auto number{SmallNumber(top)}) {
+        index = *number;
+    } else if (IsZeroNumber(std::span{top}.subspan(8))) {
+        index = ReadLE64(top.data());
+    }
+    stack.pop_back();
+    return index;
+}
+
 // Push a numeric result, paying WRITE(n) for its n bytes.
 static ALWAYS_INLINE void PushNumber(ValtypeStack& stack, varops::Meter& meter, BigUint& value)
 {
@@ -1524,7 +1568,7 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                 case OP_VERIFY: {
                     // (true -- )
                     if (stack.size() < 1) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
-                    if (PopNumber(stack, meter).IsZero()) return set_error(serror, SCRIPT_ERR_VERIFY);
+                    if (PopIsZero(stack, meter)) return set_error(serror, SCRIPT_ERR_VERIFY);
                     break;
                 }
 
@@ -1601,11 +1645,9 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                 case OP_IFDUP: {
                     // (x -- 0 | x x)
                     if (stack.size() < 1) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
-                    BigUint value{PopNumber(stack, meter)};
-                    const bool nonzero{!value.IsZero()};
-                    // x is left as it was, so only its copy pays WRITE.
-                    stack.push_back(value.MoveToValtype());
-                    if (nonzero) PushBytes(stack, meter, stack.Top());
+                    // x is read and left as it was, so only its copy pays WRITE.
+                    meter.Add(varops::ReadCost(stack.Top().size()));
+                    if (!IsZeroNumber(stack.Top())) PushBytes(stack, meter, stack.Top());
                     break;
                 }
 
@@ -1649,8 +1691,8 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                     // (xn ... x2 x1 x0 n - xn ... x2 x1 x0 xn)
                     // (xn ... x2 x1 x0 n - ... x2 x1 x0 xn)
                     if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
-                    const BigUint n{PopNumber(stack, meter)};
-                    const size_t depth{static_cast<size_t>(n.ToU64Clamped(stack.size()))};
+                    const uint64_t n{PopIndex(stack, meter)};
+                    const size_t depth{static_cast<size_t>(std::min<uint64_t>(n, stack.size()))};
                     if (depth >= stack.size()) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
                     if (opcode == OP_ROLL) {
                         meter.Add(varops::MoveCost(depth + 1));
@@ -1703,11 +1745,11 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                 case OP_SUBSTR: {
                     // (in begin size -- in[begin:begin+size])
                     if (stack.size() < 3) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
-                    const BigUint size_value{PopNumber(stack, meter)};
-                    const BigUint begin_value{PopNumber(stack, meter)};
+                    const uint64_t size_value{PopIndex(stack, meter)};
+                    const uint64_t begin_value{PopIndex(stack, meter)};
                     valtype in{stack.PopValue()};
-                    const size_t begin{static_cast<size_t>(begin_value.ToU64Clamped(in.size()))};
-                    const size_t size{static_cast<size_t>(size_value.ToU64Clamped(in.size() - begin))};
+                    const size_t begin{static_cast<size_t>(std::min<uint64_t>(begin_value, in.size()))};
+                    const size_t size{static_cast<size_t>(std::min<uint64_t>(size_value, in.size() - begin))};
                     // The selected bytes move to the front of the same storage.
                     meter.Add(varops::ArithCost(size));
                     if (!meter.Fits()) return set_error(serror, SCRIPT_ERR_VAROP_COUNT);
@@ -1720,9 +1762,9 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                 case OP_LEFT: {
                     // (in size -- in[:size])
                     if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
-                    const BigUint size_value{PopNumber(stack, meter)};
+                    const uint64_t size_value{PopIndex(stack, meter)};
                     valtype in{stack.PopValue()};
-                    in.resize(size_value.ToU64Clamped(in.size()));
+                    in.resize(static_cast<size_t>(std::min<uint64_t>(size_value, in.size())));
                     stack.push_back(std::move(in));
                     break;
                 }
@@ -1730,9 +1772,9 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                 case OP_RIGHT: {
                     // (in size -- in[-size:])
                     if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
-                    const BigUint size_value{PopNumber(stack, meter)};
+                    const uint64_t size_value{PopIndex(stack, meter)};
                     valtype in{stack.PopValue()};
-                    const size_t size{static_cast<size_t>(size_value.ToU64Clamped(in.size()))};
+                    const size_t size{static_cast<size_t>(std::min<uint64_t>(size_value, in.size()))};
                     // The kept bytes move to the front of the same storage.
                     meter.Add(varops::ArithCost(size));
                     if (!meter.Fits()) return set_error(serror, SCRIPT_ERR_VAROP_COUNT);
@@ -1838,7 +1880,7 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                 case OP_0NOTEQUAL: {
                     // (x -- bool)
                     if (stack.size() < 1) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
-                    const bool zero{PopNumber(stack, meter).IsZero()};
+                    const bool zero{PopIsZero(stack, meter)};
                     PushScalar(stack, meter, opcode == OP_NOT ? zero : !zero);
                     break;
                 }
@@ -1867,8 +1909,8 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                 case OP_BOOLOR: {
                     // (x1 x2 -- bool)
                     if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
-                    const bool x2{!PopNumber(stack, meter).IsZero()};
-                    const bool x1{!PopNumber(stack, meter).IsZero()};
+                    const bool x2{!PopIsZero(stack, meter)};
+                    const bool x1{!PopIsZero(stack, meter)};
                     PushScalar(stack, meter, opcode == OP_BOOLAND ? x1 && x2 : x1 || x2);
                     break;
                 }
