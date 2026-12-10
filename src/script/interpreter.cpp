@@ -25,8 +25,10 @@
 #include <tinyformat.h>
 #include <uint256.h>
 #include <util/check.h>
+#include <util/overflow.h>
 
 #include <algorithm>
+#include <bit>
 #include <compare>
 #include <cstring>
 #include <limits>
@@ -1299,11 +1301,21 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
 
 // Tapleaf 0xC2 stack helpers. Each adds its BIP 440 charge to the running opcode's meter.
 
+// Binary numeric opcodes compute operands of at most eight bytes as 64-bit
+// numbers and longer ones as BigUint. They charge before they choose, so both
+// ways pay the same.
+
+// Pop the top value as a numeric operand, paying READ for it.
+static ALWAYS_INLINE valtype PopOperand(ValtypeStack& stack, varops::Meter& meter)
+{
+    meter.Add(varops::ReadCost(stack.Top().size()));
+    return stack.PopValue();
+}
+
 // Pop the top value as a number, paying READ for it.
 static ALWAYS_INLINE BigUint PopNumber(ValtypeStack& stack, varops::Meter& meter)
 {
-    meter.Add(varops::ReadCost(stack.Top().size()));
-    return stack.PopBigUint();
+    return BigUint{PopOperand(stack, meter)};
 }
 
 // Whether a number is zero: all its bytes are zero, trailing zero bytes included.
@@ -1329,6 +1341,23 @@ static ALWAYS_INLINE std::optional<uint64_t> SmallNumber(std::span<const unsigne
     unsigned char padded[8]{};
     std::copy(bytes.begin(), bytes.end(), padded);
     return ReadLE64(padded);
+}
+
+// The length of a number without its trailing zero bytes.
+static ALWAYS_INLINE size_t MinimalSize(std::span<const unsigned char> bytes)
+{
+    size_t size{bytes.size()};
+    while (size > 0 && bytes[size - 1] == 0) --size;
+    return size;
+}
+
+// Replace a popped operand by the minimal encoding of a result. A nonempty
+// stack value has capacity for its word padding, so for a nonempty operand
+// this does not allocate.
+static ALWAYS_INLINE void StoreSmallNumber(valtype& operand, uint64_t number)
+{
+    operand.clear();
+    for (; number != 0; number >>= 8) operand.push_back(static_cast<unsigned char>(number));
 }
 
 // Pop the top value as a count, depth or position, paying READ for it. A value
@@ -1889,18 +1918,32 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                 case OP_SUB: {
                     // (x1 x2 -- out)
                     if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
-                    BigUint x2{PopNumber(stack, meter)};
-                    BigUint x1{PopNumber(stack, meter)};
+                    valtype x2{PopOperand(stack, meter)};
+                    valtype x1{PopOperand(stack, meter)};
                     meter.Add(varops::ArithCost(std::max(x1.size(), x2.size())));
-                    if (opcode == OP_ADD) {
-                        BigUint::OpAdd(x1, x2);
-                    } else if (!BigUint::OpSub(x1, x2)) {
-                        return set_error(serror, SCRIPT_ERR_SUB_UNDERFLOW);
+                    const auto a{SmallNumber(x1)}, b{SmallNumber(x2)};
+                    if (a && b && opcode == OP_SUB) {
+                        if (*a < *b) return set_error(serror, SCRIPT_ERR_SUB_UNDERFLOW);
+                        StoreSmallNumber(x1, *a - *b);
+                    } else if (a && b && !AdditionOverflow(*a, *b)) {
+                        // An empty x1 is zero and may have no storage, so the sum goes to x2's.
+                        if (x1.empty()) std::swap(x1, x2);
+                        StoreSmallNumber(x1, *a + *b);
+                    } else {
+                        BigUint n1{std::move(x1)};
+                        BigUint n2{std::move(x2)};
+                        if (opcode == OP_ADD) {
+                            BigUint::OpAdd(n1, n2);
+                        } else if (!BigUint::OpSub(n1, n2)) {
+                            return set_error(serror, SCRIPT_ERR_SUB_UNDERFLOW);
+                        }
+                        x1 = n1.MoveToValtype();
                     }
                     if (opcode == OP_ADD) {
-                        PushNumber(stack, meter, x1);
+                        PushBytes(stack, meter, std::move(x1));
                     } else {
-                        PushInPlace(stack, x1);
+                        // The difference is computed in x1's storage, so it pays no WRITE.
+                        stack.push_back(std::move(x1));
                     }
                     break;
                 }
@@ -1924,9 +1967,11 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                 case OP_GREATERTHANOREQUAL: {
                     // (x1 x2 -- bool), or (x1 x2 -- ) for OP_NUMEQUALVERIFY
                     if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
-                    const BigUint x2{PopNumber(stack, meter)};
-                    const BigUint x1{PopNumber(stack, meter)};
-                    const int cmp{x1.Compare(x2)};
+                    valtype x2{PopOperand(stack, meter)};
+                    valtype x1{PopOperand(stack, meter)};
+                    const auto a{SmallNumber(x1)}, b{SmallNumber(x2)};
+                    const int cmp{a && b ? (*a < *b ? -1 : *a > *b ? 1 : 0)
+                                         : BigUint{std::move(x1)}.Compare(BigUint{std::move(x2)})};
                     bool result{false};
                     switch (opcode) {
                     case OP_NUMEQUAL:
@@ -1977,15 +2022,23 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                 case OP_MUL: {
                     // (x1 x2 -- out)
                     if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
-                    const BigUint x2{PopNumber(stack, meter)};
-                    const BigUint x1{PopNumber(stack, meter)};
+                    valtype x2{PopOperand(stack, meter)};
+                    valtype x1{PopOperand(stack, meter)};
                     // BIP 441 charges the multiplication and the WRITE of its full
                     // product span before multiplying.
                     meter.Add(varops::MulCost(std::max(x1.size(), x2.size()), std::min(x1.size(), x2.size())) +
                               varops::WriteCost(varops::WordSpan(x1.size()) + varops::WordSpan(x2.size())));
                     if (!meter.Fits()) return set_error(serror, SCRIPT_ERR_VAROP_COUNT);
-                    BigUint product{BigUint::OpMul(x1, x2)};
-                    stack.push_back(product.MoveToValtype());
+                    if (const auto a{SmallNumber(x1)}, b{SmallNumber(x2)};
+                        a && b && std::bit_width(*a) + std::bit_width(*b) <= 64) {
+                        // The product fits in 64 bits, and it is zero if x1 is empty.
+                        StoreSmallNumber(x1, *a * *b);
+                    } else {
+                        const BigUint n1{std::move(x1)};
+                        const BigUint n2{std::move(x2)};
+                        x1 = BigUint::OpMul(n1, n2).MoveToValtype();
+                    }
+                    stack.push_back(std::move(x1));
                     break;
                 }
 
@@ -1993,18 +2046,25 @@ static bool EvalTapleaf0xC2Impl(ValtypeStack& stack, const CScript& unrolled, co
                 case OP_MOD: {
                     // (x1 x2 -- out)
                     if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
-                    BigUint x2{PopNumber(stack, meter)};
-                    BigUint x1{PopNumber(stack, meter)};
+                    valtype x2{PopOperand(stack, meter)};
+                    valtype x1{PopOperand(stack, meter)};
                     // BIP 441 charges the lengths without trailing zero bytes, so
                     // zero-padding the divisor cannot lower the prepaid charge.
-                    x1.TrimTrailingZeros();
-                    x2.TrimTrailingZeros();
-                    meter.Add(varops::DivCost(x1.size(), x2.size()));
+                    meter.Add(varops::DivCost(MinimalSize(x1), MinimalSize(x2)));
                     if (!meter.Fits()) return set_error(serror, SCRIPT_ERR_VAROP_COUNT);
-                    if (!(opcode == OP_DIV ? BigUint::OpDiv(x1, x2) : BigUint::OpMod(x1, x2))) {
-                        return set_error(serror, SCRIPT_ERR_DIVIDE_BY_ZERO);
+                    if (const auto a{SmallNumber(x1)}, b{SmallNumber(x2)}; a && b) {
+                        if (*b == 0) return set_error(serror, SCRIPT_ERR_DIVIDE_BY_ZERO);
+                        StoreSmallNumber(x1, opcode == OP_DIV ? *a / *b : *a % *b);
+                    } else {
+                        BigUint n1{std::move(x1)};
+                        BigUint n2{std::move(x2)};
+                        if (!(opcode == OP_DIV ? BigUint::OpDiv(n1, n2) : BigUint::OpMod(n1, n2))) {
+                            return set_error(serror, SCRIPT_ERR_DIVIDE_BY_ZERO);
+                        }
+                        x1 = n1.MoveToValtype();
                     }
-                    PushInPlace(stack, x1);
+                    // The result is computed in x1's storage, so it pays no WRITE.
+                    stack.push_back(std::move(x1));
                     break;
                 }
 
