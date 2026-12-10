@@ -8,8 +8,10 @@
 #include <script/varops.h>
 #include <serialize.h>
 #include <streams.h>
+#include <util/check.h>
 #include <util/overflow.h>
 
+#include <algorithm>
 #include <compare>
 #include <cstddef>
 #include <ios>
@@ -154,19 +156,48 @@ bool Unroll(const Program& program, varops::Budget& varops_budget, CScript& unro
     unrolled.clear();
     // Without declarations the unrolled script is the committed script itself.
     if (program.bodies.empty()) return true;
-    unrolled.reserve(totals.length);
+    // Decoding computed the unrolled length, so the script is written into
+    // storage of exactly that size.
+    const size_t length{static_cast<size_t>(totals.length)};
+    unrolled.resize_uninitialized(length);
+    unsigned char* const out{unrolled.data()};
+    size_t written{0};
+    // Decoding computed the length from the same instructions, so they fit.
+    const auto append{[&](const unsigned char* bytes, size_t count) {
+        if (!Assume(count <= length - written)) return false;
+        std::copy_n(bytes, count, out + written);
+        written += count;
+        return true;
+    }};
+    // A body unrolls to the same bytes wherever it is referenced. Once one
+    // expansion of a body is complete, later references copy it instead of
+    // walking the body again.
+    constexpr uint32_t NONE{std::numeric_limits<uint32_t>::max()};
+    std::vector<uint32_t> expansion_begin(program.bodies.size(), NONE);
     const ScriptIterator script_begin{program.script.begin()};
-    // Byte offsets into the committed script, compact like Program::Body.
+    // Byte offsets into the committed script, compact like Program::Body, and
+    // the body being expanded (NONE for the main script) with the offset of its
+    // expansion in the unrolled script.
     struct Frame {
         uint32_t pc;
         uint32_t end;
+        uint32_t body;
+        uint32_t out_begin;
     };
     // References go only to earlier declarations, so the frame stack is at most
     // one deeper than the number of declarations.
-    std::vector<Frame> frames{{static_cast<uint32_t>(program.main_begin - script_begin), static_cast<uint32_t>(program.script.size())}};
+    std::vector<Frame> frames{{static_cast<uint32_t>(program.main_begin - script_begin),
+                               static_cast<uint32_t>(program.script.size()), NONE, 0}};
     while (!frames.empty()) {
         Frame& frame{frames.back()};
         if (frame.pc == frame.end) {
+            if (frame.body != NONE) {
+                // Decoding computed each body's unrolled length too, and copies rely on it.
+                if (!Assume(written - frame.out_begin == program.bodies[frame.body].length)) {
+                    return SetError(serror, SCRIPT_ERR_BAD_OPCODE);
+                }
+                expansion_begin[frame.body] = frame.out_begin;
+            }
             frames.pop_back();
             continue;
         }
@@ -182,11 +213,18 @@ bool Unroll(const Program& program, varops::Budget& varops_budget, CScript& unro
         frame.pc = static_cast<uint32_t>(pc - script_begin);
         if (opcode == OP_CALLMACRO) {
             const auto& body{program.bodies[index]};
-            frames.push_back({body.begin, body.end});
+            if (expansion_begin[index] == NONE) {
+                frames.push_back({body.begin, body.end, static_cast<uint32_t>(index), static_cast<uint32_t>(written)});
+                continue;
+            }
+            // The finished expansion ends at or before `written`, so the copy
+            // does not overlap it.
+            if (!append(out + expansion_begin[index], body.length)) return SetError(serror, SCRIPT_ERR_BAD_OPCODE);
             continue;
         }
-        unrolled.insert(unrolled.end(), begin, pc);
+        if (!append(&*begin, static_cast<size_t>(pc - begin))) return SetError(serror, SCRIPT_ERR_BAD_OPCODE);
     }
+    if (!Assume(written == length)) return SetError(serror, SCRIPT_ERR_BAD_OPCODE);
     return true;
 }
 
